@@ -18,7 +18,11 @@ if tuple(map(int, airflow.__version__.split(".")[:2])) < (3, 0):
 else:
     from airflow.sdk.definitions.context import Context
 
-from airflow_hop.hooks import HopHook
+from airflow_hop.hooks import HopHook, HopUnavailableError
+
+
+class HopStatusUnavailableError(AirflowException):
+    """O status remoto ficou indisponivel alem da janela tolerada."""
 
 
 class HopBaseOperator(BaseOperator):
@@ -71,6 +75,8 @@ class HopBaseOperator(BaseOperator):
         status_log_interval,
         http_connect_timeout,
         http_read_timeout,
+        status_retry_window,
+        status_retry_interval,
     ):
         self.project_path = project_path
         self.project_name = project_name
@@ -84,6 +90,8 @@ class HopBaseOperator(BaseOperator):
         self.status_log_interval = max(self.poll_interval, status_log_interval)
         self.http_connect_timeout = http_connect_timeout
         self.http_read_timeout = http_read_timeout
+        self.status_retry_window = max(0, status_retry_window)
+        self.status_retry_interval = max(1, status_retry_interval)
         self.remote_id = None
         self._remote_kind = None
         self._remote_name = None
@@ -158,10 +166,11 @@ class HopBaseOperator(BaseOperator):
             )
             self._record(context, "stop_failed", reason=reason, error=str(error))
 
-    def _wait_for_completion(self, context: Context, status_call):
+    def _wait_for_completion(self, context: Context, status_call, reset_status_client):
         started = time.monotonic()
         last_status = None
         last_log_at = 0.0
+        status_unavailable_at = None
         while True:
             elapsed = int(time.monotonic() - started)
             if self.remote_timeout is not None and elapsed >= self.remote_timeout:
@@ -171,7 +180,34 @@ class HopBaseOperator(BaseOperator):
                     f"{self._remote_kind}={self._remote_name}, id={self.remote_id}"
                 )
 
-            response = status_call()
+            try:
+                response = status_call()
+            except HopUnavailableError as error:
+                now = time.monotonic()
+                if status_unavailable_at is None:
+                    status_unavailable_at = now
+                    self.log.warning(
+                        "HOP_EXECUTION status_unavailable kind=%s name=%s id=%s error=%s",
+                        self._remote_kind, self._remote_name, self.remote_id, error,
+                    )
+                unavailable_for = int(now - status_unavailable_at)
+                if unavailable_for >= self.status_retry_window:
+                    raise HopStatusUnavailableError(
+                        f"Hop permaneceu indisponivel por {unavailable_for}s ao consultar "
+                        f"{self._remote_kind}={self._remote_name}, id={self.remote_id}"
+                    ) from error
+                # Uma conexao que excedeu o read timeout nao deve ser reutilizada.
+                reset_status_client()
+                time.sleep(self.status_retry_interval)
+                continue
+
+            if status_unavailable_at is not None:
+                self.log.info(
+                    "HOP_EXECUTION status_recovered kind=%s name=%s id=%s unavailable_for=%ss",
+                    self._remote_kind, self._remote_name, self.remote_id,
+                    int(time.monotonic() - status_unavailable_at),
+                )
+                status_unavailable_at = None
             status = response[f"{self._remote_kind}-status"]
             status_desc = status.get("status_desc", "UNKNOWN")
             now = time.monotonic()
@@ -238,6 +274,8 @@ class HopWorkflowOperator(HopBaseOperator):
         status_log_interval=60,
         http_connect_timeout=5,
         http_read_timeout=30,
+        status_retry_window=120,
+        status_retry_interval=10,
         **kwargs,
     ):
         dag = kwargs.get("dag")
@@ -258,6 +296,7 @@ class HopWorkflowOperator(HopBaseOperator):
             poll_interval=poll_interval, remote_timeout=remote_timeout,
             status_log_interval=status_log_interval,
             http_connect_timeout=http_connect_timeout, http_read_timeout=http_read_timeout,
+            status_retry_window=status_retry_window, status_retry_interval=status_retry_interval,
         )
 
     def execute(self, context: Context) -> Any:
@@ -267,9 +306,14 @@ class HopWorkflowOperator(HopBaseOperator):
         self._set_remote_execution(context, "workflow", self.workflow, work_id)
         try:
             client.start_workflow(self.workflow, work_id)
-            status = self._wait_for_completion(context, lambda: client.workflow_status(self.workflow, work_id))
+            status = self._wait_for_completion(
+                context, lambda: client.workflow_status(self.workflow, work_id), client.reset_session,
+            )
             self._log_remote_result(status)
             self._record(context, "finished")
+        except HopStatusUnavailableError:
+            # O workflow pode continuar ativo: nao o cancele por uma falha de observacao.
+            raise
         except Exception:
             self._stop_remote(context, "operator_exception")
             raise
@@ -296,6 +340,8 @@ class HopPipelineOperator(HopBaseOperator):
         status_log_interval=60,
         http_connect_timeout=5,
         http_read_timeout=30,
+        status_retry_window=120,
+        status_retry_interval=10,
         **kwargs,
     ):
         dag = kwargs.get("dag")
@@ -317,6 +363,7 @@ class HopPipelineOperator(HopBaseOperator):
             poll_interval=poll_interval, remote_timeout=remote_timeout,
             status_log_interval=status_log_interval,
             http_connect_timeout=http_connect_timeout, http_read_timeout=http_read_timeout,
+            status_retry_window=status_retry_window, status_retry_interval=status_retry_interval,
         )
 
     def execute(self, context: Context) -> Any:
@@ -327,9 +374,14 @@ class HopPipelineOperator(HopBaseOperator):
         try:
             client.prepare_pipeline_exec(self.pipeline, pipe_id)
             client.start_pipeline_execution(self.pipeline, pipe_id)
-            status = self._wait_for_completion(context, lambda: client.pipeline_status(self.pipeline, pipe_id))
+            status = self._wait_for_completion(
+                context, lambda: client.pipeline_status(self.pipeline, pipe_id), client.reset_session,
+            )
             self._log_remote_result(status)
             self._record(context, "finished")
+        except HopStatusUnavailableError:
+            # O pipeline pode continuar ativo: nao o cancele por uma falha de observacao.
+            raise
         except Exception:
             self._stop_remote(context, "operator_exception")
             raise

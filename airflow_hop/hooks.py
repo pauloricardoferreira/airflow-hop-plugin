@@ -18,6 +18,14 @@ from airflow.exceptions import AirflowException
 from airflow_hop.xml import XMLBuilder
 
 
+class HopUnavailableError(AirflowException):
+    """Falha de transporte ao comunicar com o Hop Server.
+
+    Esta excecao permite que o operador diferencie uma resposta invalida do
+    Hop de uma indisponibilidade temporaria da rede ou do servidor.
+    """
+
+
 class HopHook(BaseHook):
     """Obtém uma conexão Airflow e cria um cliente REST para o Hop Server."""
 
@@ -61,7 +69,7 @@ class HopHook(BaseHook):
                 )
                 response.raise_for_status()
             except RequestException as error:
-                raise AirflowException(
+                raise HopUnavailableError(
                     f"Hop indisponivel em {method} {url}: {type(error).__name__}: {error}"
                 ) from error
             try:
@@ -74,6 +82,11 @@ class HopHook(BaseHook):
                     f"Hop recusou {method} {endpoint}: {webresult.get('message', 'erro desconhecido')}"
                 )
             return result
+
+        def reset_session(self):
+            """Descarta conexoes persistentes depois de uma falha de leitura."""
+            self.session.close()
+            self.session = requests.Session()
 
         @staticmethod
         def _execution_params(name, execution_id):
